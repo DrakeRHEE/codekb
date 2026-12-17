@@ -1,13 +1,13 @@
 """Tests for the Spring AOP annotation-handler adapter (issue #44).
 
 Covers the pointcut shape allowlist, the accepted shapes, the refusals, the
-methods left out on the annotated side, name resolution and the adapter end
-to end (tools, refresh). The relation itself
+methods left out on the annotated side, name resolution, the adapter end to
+end (tools, refresh) and the build-module scoping. The relation itself
 (storage, tool outputs, summarization) is covered by test_annotation_handlers.
 """
 
 from pathlib import Path
-from typing import Tuple
+from typing import Dict, Optional, Set, Tuple
 from unittest.mock import MagicMock
 
 import pytest
@@ -764,3 +764,353 @@ class TestEndToEnd:
         to_summarize = orch._refresh_plan.components_to_summarize()
         assert post in to_summarize and transfer in to_summarize  # callee changed
         assert settle not in to_summarize and advice not in to_summarize
+
+
+# ── the Spring adapter: build modules ────────────────────────────────────
+
+
+def _pom(artifact: str, deps=(), *, parent: str = "parent", modules=(), managed=(),
+         profile_deps=()) -> str:  # fmt: skip
+    """A minimal POM; ``managed`` go into dependencyManagement, which is no dependency."""
+
+    def dependencies(names):
+        return "".join(
+            f"<dependency><groupId>com.example</groupId><artifactId>{n}</artifactId></dependency>"
+            for n in names
+        )
+
+    parent_xml = (
+        f"<parent><groupId>com.example</groupId><artifactId>{parent}</artifactId></parent>"
+        if parent else ""
+    )  # fmt: skip
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<project xmlns="http://maven.apache.org/POM/4.0.0">\n'
+        f"  {parent_xml}<artifactId>{artifact}</artifactId>\n"
+        + (f"  <modules>{''.join(f'<module>{m}</module>' for m in modules)}</modules>\n" if modules else "")
+        + (f"  <dependencyManagement><dependencies>{dependencies(managed)}</dependencies>"
+           "</dependencyManagement>\n" if managed else "")
+        + (f"  <dependencies>{dependencies(deps)}</dependencies>\n" if deps else "")
+        + (f"  <profiles><profile><id>p</id><dependencies>{dependencies(profile_deps)}"
+           "</dependencies></profile></profiles>\n" if profile_deps else "")
+        + "</project>\n"
+    )  # fmt: skip
+
+
+def _java(module: str, package: str, name: str, body: str) -> Tuple[str, str]:
+    path = f"{module}/src/main/java/{package.replace('.', '/')}/{name}.java"
+    return path, f"package {package};\n\n{body}"
+
+
+def _app_aspect(package: str) -> str:
+    return POLICY_ASPECT.replace("package com.example.aspect;", f"package {package};")
+
+
+def _controller(package: str, name: str) -> str:
+    return (
+        f"package {package};\n\nimport com.example.annot.PolicyCheck;\n\npublic class {name} {{\n"
+        "    @PolicyCheck\n    public String handle(String r) {\n        return r;\n    }\n}\n"
+    )
+
+
+def _modular(tmp_path: Path, files: Dict[str, str]) -> Set[Tuple[str, str]]:
+    """(annotated method, advice) pairs as "module/Class.method" strings."""
+    kb, analyzer = _analyze(tmp_path, files)
+    module_of = {c.id: Path(c.file_path).relative_to(tmp_path).parts[0] for c in kb.components}
+    return {
+        (f"{module_of[caller]}/{derive_display_name(caller, 'java')}",
+         f"{module_of[h]}/{derive_display_name(h, 'java')}")
+        for caller, handlers in _annotation_links(analyzer).items()
+        for h in handlers
+    }  # fmt: skip
+
+
+def _two_apps(*, mgr_pom: Optional[str] = None, mch_pom: Optional[str] = None) -> Dict[str, str]:
+    """The jeepay shape: core (annotation), service, and two applications that
+    each carry their own aspect for the same annotation."""
+    files = {
+        "pom.xml": _pom("parent", parent="", modules=["core", "service", "mgr", "mch"],
+                        managed=["core", "service", "mgr", "mch"]),
+        "core/pom.xml": _pom("core"),
+        "service/pom.xml": _pom("service", ["core"]),
+        "mgr/pom.xml": mgr_pom if mgr_pom is not None else _pom("mgr", ["service"]),
+        "mch/pom.xml": mch_pom if mch_pom is not None else _pom("mch", ["service"]),
+    }  # fmt: skip
+    for module, package, name, body in (
+        ("core", "com.example.annot", "PolicyCheck", POLICY_CHECK.split("\n", 2)[2]),
+        ("mgr", "com.example.mgr", "PolicyAspect", _app_aspect("com.example.mgr").split("\n", 2)[2]),
+        ("mch", "com.example.mch", "PolicyAspect", _app_aspect("com.example.mch").split("\n", 2)[2]),
+        ("mgr", "com.example.mgr", "MgrController", _controller("com.example.mgr", "MgrController").split("\n", 2)[2]),
+        ("mch", "com.example.mch", "MchController", _controller("com.example.mch", "MchController").split("\n", 2)[2]),
+    ):  # fmt: skip
+        path, text = _java(module, package, name, body)
+        files[path] = text
+    return files
+
+
+OWN_APP_ONLY = {
+    ("mgr/MgrController.handle", "mgr/PolicyAspect.apply"),
+    ("mch/MchController.handle", "mch/PolicyAspect.apply"),
+}
+EVERY_PAIR = OWN_APP_ONLY | {
+    ("mgr/MgrController.handle", "mch/PolicyAspect.apply"),
+    ("mch/MchController.handle", "mgr/PolicyAspect.apply"),
+}
+
+
+class TestBuildModules:
+    def test_an_application_aspect_does_not_link_methods_of_another_application(self, tmp_path):
+        assert _modular(tmp_path, _two_apps()) == OWN_APP_ONLY
+
+    def test_a_shared_core_aspect_links_the_methods_of_every_application(self, tmp_path):
+        files = _two_apps()
+        for path in [p for p in files if p.endswith("PolicyAspect.java")]:
+            del files[path]
+        path, text = _java(
+            "core", "com.example.aspect", "PolicyAspect", POLICY_ASPECT.split("\n", 2)[2]
+        )
+        files[path] = text
+        assert _modular(tmp_path, files) == {
+            ("mgr/MgrController.handle", "core/PolicyAspect.apply"),
+            ("mch/MchController.handle", "core/PolicyAspect.apply"),
+        }
+
+    def test_a_core_bean_is_linked_to_the_aspect_of_an_application_depending_on_it(self, tmp_path):
+        files = _two_apps()
+        path, text = _java("service", "com.example.svc", "Ledger",
+                           _controller("com.example.svc", "Ledger").split("\n", 2)[2])  # fmt: skip
+        files[path] = text
+        assert _modular(tmp_path, files) == OWN_APP_ONLY | {
+            ("service/Ledger.handle", "mgr/PolicyAspect.apply"),
+            ("service/Ledger.handle", "mch/PolicyAspect.apply"),
+        }
+
+    def test_dependencies_inherited_from_the_parent_or_in_a_profile_count(self, tmp_path):
+        files = _two_apps(mgr_pom=_pom("mgr", profile_deps=["mch"]))
+        assert _modular(tmp_path / "profile", files) == EVERY_PAIR  # mgr's classpath holds mch
+        files = _two_apps()
+        files["pom.xml"] = _pom(
+            "parent", ["mch"], parent="", modules=["core", "service", "mgr", "mch"]
+        )
+        assert _modular(tmp_path / "inherited", files) == EVERY_PAIR
+
+    def test_a_single_module_repository_is_not_restricted(self, tmp_path):
+        files = {"pom.xml": _pom("app", parent="")}
+        for path, text in _two_apps().items():
+            if path.endswith(".java"):
+                files["src/" + path.split("/src/", 1)[1]] = text
+        kb, analyzer = _analyze(tmp_path, files)
+        pairs = {
+            (derive_display_name(caller, "java"), Path(file_of).parent.name)
+            for caller, hs in _annotation_links(analyzer).items()
+            for file_of in (str(next(c.file_path for c in kb.components if c.id == h)) for h in hs)
+        }
+        assert pairs == {(c, app) for c in ("MgrController.handle", "MchController.handle")
+                         for app in ("mgr", "mch")}  # fmt: skip
+
+    @pytest.mark.parametrize(
+        "mch_pom",
+        ["<project><artifactId>mch", "not xml at all",
+         '<?xml version="1.0"?>\n<!DOCTYPE project [<!ENTITY dep "service">]>\n'
+         "<project><artifactId>mch</artifactId><dependencies><dependency><artifactId>&dep;"
+         "</artifactId></dependency></dependencies></project>\n",
+         "<project><dependencies/></project>"],
+        ids=["truncated", "not_xml", "entity", "no_artifact_id"],
+    )  # fmt: skip
+    def test_an_unreadable_build_file_lifts_the_restriction(self, tmp_path, mch_pom):
+        assert _modular(tmp_path, _two_apps(mch_pom=mch_pom)) == EVERY_PAIR
+
+    def test_no_build_files_or_no_in_repo_dependencies_lift_the_restriction(self, tmp_path):
+        files = {p: t for p, t in _two_apps().items() if not p.endswith("pom.xml")}
+        assert _modular(tmp_path / "none", files) == EVERY_PAIR
+        files = _two_apps(mgr_pom=_pom("mgr"), mch_pom=_pom("mch"))
+        files["service/pom.xml"] = _pom("service")
+        assert _modular(tmp_path / "independent", files) == EVERY_PAIR
+
+    def test_gradle_project_dependencies(self, tmp_path):
+        files = {p: t for p, t in _two_apps().items() if not p.endswith("pom.xml")}
+        files["settings.gradle"] = (
+            "rootProject.name = 'demo'\ninclude 'core', 'service', 'mgr', 'mch'\n"
+        )
+        files["core/build.gradle"] = "plugins { id 'java-library' }\n"
+        files["service/build.gradle"] = "dependencies {\n    api project(':core')\n}\n"
+        files["mgr/build.gradle"] = (
+            "dependencies {\n    implementation project(path: ':service')\n}\n"
+        )
+        files["mch/build.gradle.kts"] = (
+            'dependencies {\n    implementation(project(":service"))\n}\n'
+        )
+        assert _modular(tmp_path / "gradle", files) == OWN_APP_ONLY
+        files["mch/build.gradle.kts"] = "dependencies {\n    implementation(projects.service)\n}\n"
+        assert _modular(tmp_path / "accessor", files) == EVERY_PAIR
+        files["mch/build.gradle.kts"] = (
+            'dependencies {\n    implementation(project(":nowhere"))\n}\n'
+        )
+        assert _modular(tmp_path / "unresolved", files) == EVERY_PAIR
+
+    def test_gradle_subprojects_blocks_below_the_root_apply_to_their_projects(self, tmp_path):
+        files = {p: t for p, t in _two_apps().items() if not p.endswith("pom.xml")}
+        files = {
+            ("apps/" + p if p.startswith(("mgr/", "mch/")) else p): t for p, t in files.items()
+        }
+        for path in [p for p in files if p.endswith("PolicyAspect.java")]:
+            del files[path]
+        path, text = _java(
+            "core", "com.example.aspect", "PolicyAspect", POLICY_ASPECT.split("\n", 2)[2]
+        )
+        files[path] = text
+        files["settings.gradle"] = "include ':core', ':apps:mgr', ':apps:mch'\n"
+        files["core/build.gradle"] = "plugins { id 'java-library' }\n"
+        files["apps/build.gradle"] = (
+            "subprojects {\n    dependencies { implementation project(':core') }\n}\n"
+        )
+        files["apps/mgr/build.gradle"] = "plugins { id 'java' }\n"
+        files["apps/mch/build.gradle"] = "plugins { id 'java' }\n"
+        assert _modular(tmp_path, files) == {
+            ("apps/MgrController.handle", "core/PolicyAspect.apply"),
+            ("apps/MchController.handle", "core/PolicyAspect.apply"),
+        }
+
+    def test_a_module_in_a_directory_named_like_build_output_is_seen(self, tmp_path):
+        # "out" (like "bin" and "target") is analysed but skipped by the module walk.
+        files = {(p.replace("mch/", "out/", 1) if p.startswith("mch/") else p): t
+                 for p, t in _two_apps().items()}  # fmt: skip
+        files["out/pom.xml"] = _pom("out", ["service"])
+        assert _modular(tmp_path, files) == {
+            ("mgr/MgrController.handle", "mgr/PolicyAspect.apply"),
+            ("out/MchController.handle", "out/PolicyAspect.apply"),
+        }
+
+    @pytest.mark.parametrize("skipped", ["out", "target"])
+    def test_a_file_under_a_skipped_directory_without_a_build_file_is_not_restricted(
+        self, tmp_path, skipped
+    ):
+        files = _two_apps()
+        files[f"mgr/{skipped}/generated/com/example/gen/Generated.java"] = _controller(
+            "com.example.gen", "Generated"
+        )
+        assert _modular(tmp_path, files) == OWN_APP_ONLY | {
+            ("mgr/Generated.handle", "mgr/PolicyAspect.apply"),
+            ("mgr/Generated.handle", "mch/PolicyAspect.apply"),
+        }
+
+    def test_a_java_package_named_like_an_output_directory_stays_scoped(self, tmp_path):
+        files = _two_apps()
+        path, text = _java("mgr", "com.example.mgr.target", "TargetController",
+                           _controller("com.example.mgr.target", "TargetController").split("\n", 2)[2])  # fmt: skip
+        files[path] = text
+        assert "/com/example/mgr/target/" in path
+        assert _modular(tmp_path, files) == OWN_APP_ONLY | {
+            ("mgr/TargetController.handle", "mgr/PolicyAspect.apply"),
+        }
+
+    def test_build_files_above_the_sources_lift_the_restriction(self, tmp_path):
+        (tmp_path / "pom.xml").write_text(_pom("outside", parent=""), encoding="utf-8")
+        (tmp_path / "sibling").mkdir()
+        (tmp_path / "sibling" / "pom.xml").write_text(_pom("mgr", ["mch"]), encoding="utf-8")
+        assert _modular(tmp_path / "repo", _two_apps()) == EVERY_PAIR
+
+    def test_test_scoped_dependencies_do_not_join_applications(self, tmp_path):
+        mgr_pom = _pom("mgr", ["service"]).replace(
+            "</dependencies>",
+            "<dependency><groupId>com.example</groupId><artifactId>mch</artifactId>"
+            "<scope>test</scope></dependency></dependencies>",
+        )
+        assert _modular(tmp_path / "maven", _two_apps(mgr_pom=mgr_pom)) == OWN_APP_ONLY
+        files = {p: t for p, t in _two_apps().items() if not p.endswith("pom.xml")}
+        files["settings.gradle"] = "include 'core', 'service', 'mgr', 'mch'\n"
+        files["core/build.gradle"] = "plugins { id 'java-library' }\n"
+        files["service/build.gradle"] = "dependencies {\n    api project(':core')\n}\n"
+        files["mgr/build.gradle"] = (
+            "dependencies {\n    implementation project(':service')\n"
+            "    testImplementation project(':mch')\n    testRuntimeOnly(project(':mch'))\n}\n"
+        )
+        files["mch/build.gradle.kts"] = (
+            'dependencies {\n    implementation(project(":service"))\n}\n'
+        )
+        assert _modular(tmp_path / "gradle", files) == OWN_APP_ONLY
+        files["mgr/build.gradle"] += "dependencies {\n    runtimeOnly project(':mch')\n}\n"
+        assert _modular(tmp_path / "runtime", files) == EVERY_PAIR
+
+    def test_a_dependency_with_another_group_id_is_not_the_in_repo_module(self, tmp_path):
+        def mgr_pom(group: str) -> str:
+            return _pom("mgr", ["service"]).replace(
+                "</dependencies>",
+                f"<dependency><groupId>{group}</groupId><artifactId>mch</artifactId></dependency>"
+                "</dependencies>",
+            )
+
+        files = _two_apps(mgr_pom=mgr_pom("org.other"))
+        assert _modular(tmp_path / "external", files) == OWN_APP_ONLY
+        files = _two_apps(mgr_pom=mgr_pom("${project.groupId}"))
+        assert _modular(tmp_path / "property", files) == EVERY_PAIR  # unknown group: matches
+
+    def test_a_multi_module_repository_using_project_group_id_stays_scoped(self, tmp_path):
+        def pom(artifact: str, deps=()) -> str:
+            return _pom(artifact, deps).replace(
+                "<groupId>com.example</groupId><artifactId>", "<groupId>${project.groupId}</groupId><artifactId>"
+            ).replace(
+                "<parent><groupId>${project.groupId}</groupId>", "<parent><groupId>com.example</groupId>"
+            )  # fmt: skip
+
+        files = _two_apps(mgr_pom=pom("mgr", ["service"]), mch_pom=pom("mch", ["service"]))
+        files["service/pom.xml"] = pom("service", ["core"])
+        assert "${project.groupId}</groupId><artifactId>service" in files["mgr/pom.xml"]
+        assert _modular(tmp_path, files) == OWN_APP_ONLY
+
+    @pytest.mark.parametrize(
+        "group,artifact,lifted",
+        [("org.scala-lang", "scala-library_${scala.binary.version}", False),
+         ("com.example", "${service.artifact}", True),
+         ("${project.groupId}", "${service.artifact}", True),
+         (None, "${service.artifact}", True)],
+        ids=["external", "in_repo_group", "property_group", "no_group"],
+    )  # fmt: skip
+    def test_a_property_artifact_id_lifts_the_restriction_unless_external(
+        self, tmp_path, group, artifact, lifted
+    ):
+        group_xml = f"<groupId>{group}</groupId>" if group else ""
+        mgr_pom = _pom("mgr", ["service"]).replace(
+            "</dependencies>",
+            f"<dependency>{group_xml}<artifactId>{artifact}</artifactId></dependency></dependencies>",
+        )
+        expected = EVERY_PAIR if lifted else OWN_APP_ONLY
+        assert _modular(tmp_path, _two_apps(mgr_pom=mgr_pom)) == expected
+
+    def test_a_property_artifact_id_lifts_when_in_repo_group_ids_are_properties(self, tmp_path):
+        def own_group(pom: str) -> str:
+            return pom.replace(
+                "</parent><artifactId>", "</parent><groupId>${g}</groupId><artifactId>"
+            )
+
+        mgr_pom = _pom("mgr", ["service"]).replace(
+            "</dependencies>",
+            "<dependency><groupId>com.example</groupId><artifactId>${service.artifact}</artifactId>"
+            "</dependency></dependencies>",
+        )
+        files = _two_apps(mgr_pom=own_group(mgr_pom), mch_pom=own_group(_pom("mch", ["service"])))
+        files["core/pom.xml"] = own_group(files["core/pom.xml"])
+        files["service/pom.xml"] = own_group(files["service/pom.xml"])
+        assert "<groupId>${g}</groupId><artifactId>service" in files["service/pom.xml"]
+        # com.example may well be one of the modules' groupIds: not taken as external.
+        assert _modular(tmp_path, files) == EVERY_PAIR
+
+    def test_a_property_in_a_module_artifact_id_lifts_the_restriction(self, tmp_path):
+        files = _two_apps(mch_pom=_pom("${mch.name}", ["service"]))
+        assert _modular(tmp_path, files) == EVERY_PAIR
+
+    @pytest.mark.parametrize(
+        "reference",
+        ['project(mapOf("path" to ":service"))', "project(serviceProject)"],
+        ids=["map_of", "variable"],
+    )
+    def test_a_non_literal_gradle_project_reference_lifts_the_restriction(
+        self, tmp_path, reference
+    ):
+        files = {p: t for p, t in _two_apps().items() if not p.endswith("pom.xml")}
+        files["settings.gradle"] = "include 'core', 'service', 'mgr', 'mch'\n"
+        files["core/build.gradle"] = "plugins { id 'java-library' }\n"
+        files["service/build.gradle"] = "dependencies {\n    api project(':core')\n}\n"
+        files["mgr/build.gradle"] = "dependencies {\n    implementation project(':service')\n}\n"
+        files["mch/build.gradle.kts"] = f"dependencies {{\n    implementation({reference})\n}}\n"
+        assert _modular(tmp_path, files) == EVERY_PAIR

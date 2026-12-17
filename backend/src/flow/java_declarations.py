@@ -14,10 +14,12 @@ annotated side, the methods Spring's proxy-based AOP may advise.
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from ..core.logging_utils import get_logger
 from ..core.models import Component, ComponentType
+from .java_build_modules import BuildModules, read_build_modules
 
 logger = get_logger(__name__)
 
@@ -95,6 +97,12 @@ class TypeIndex:
     types: Set[str] = field(default_factory=set)  # FQNs, nested types as p.Outer.Inner
     nested: Dict[str, Set[str]] = field(default_factory=dict)  # simple name -> FQNs
     runtime_annotations: Set[str] = field(default_factory=set)  # @Retention(RUNTIME)
+    paths: List[str] = field(default_factory=list)  # the files read
+
+    @cached_property
+    def modules(self) -> BuildModules:
+        """Build modules of the files, read on first use (see ``java_build_modules``)."""
+        return read_build_modules(self.paths)
 
 
 def read_java_files(
@@ -130,7 +138,7 @@ def read_java_files(
     ambiguous |= {key for key, count in declared.items() if count > 1}
     for key in ambiguous:
         methods.pop(key, None)
-    index = TypeIndex()
+    index = TypeIndex(paths=[f.path for f in files])
     for f in files:
         for path in f.types:
             index.types.add(_qualify(f.package, path))

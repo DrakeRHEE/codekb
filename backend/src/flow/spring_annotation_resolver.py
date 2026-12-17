@@ -40,7 +40,10 @@ subclass's scope).
 Annotated side. A method the adapter takes as advisable
 (``java_declarations.advisable_methods``) gets a link for each of its
 annotations, or its class's for ``@within``, that resolves to the in-repo
-``@interface`` an advice names, with ``@Retention(RetentionPolicy.RUNTIME)``.
+``@interface`` an advice names, with ``@Retention(RetentionPolicy.RUNTIME)``,
+unless the build files show that no in-repo module's dependency closure
+holds both the method and the aspect (two applications of one repository,
+each with its own aspect; see ``java_build_modules``).
 """
 
 import re
@@ -87,29 +90,37 @@ def resolve_spring_annotation_handlers(
     if not index.runtime_annotations:
         return []
     extended = {_simple(name) for f in files for cls in f.classes for name in cls.supertypes}
-    # annotation FQN -> [(scope, advice id)]
-    handlers: Dict[str, List[Tuple[str, str]]] = {}
+    # annotation FQN -> [(scope, advice id, advice file)]
+    handlers: Dict[str, List[Tuple[str, str, str]]] = {}
     for f in files:
         for cls in f.classes:
             if _is_aspect(cls, f, index, extended):
                 for fqn, scope, advice_id in _advice_references(cls, f, index, methods):
-                    handlers.setdefault(fqn, []).append((scope, advice_id))
+                    handlers.setdefault(fqn, []).append((scope, advice_id, f.path))
     links = set()
     for f, cls, targets in advisable_methods(files, index, methods) if handlers else ():
         for method, method_id in targets:
             for annotation in method.annotations:
                 fqn = resolve_annotation(annotation.written, f, index) or ""
-                for scope, advice_id in handlers.get(fqn, ()):
-                    if scope == _METHOD:
+                for scope, advice_id, advice_path in handlers.get(fqn, ()):
+                    if scope == _METHOD and _same_application(f.path, advice_path, index):
                         links.add((method_id, advice_id, annotation.line))
         for annotation in cls.annotations:
             fqn = resolve_annotation(annotation.written, f, index) or ""
-            for scope, advice_id in handlers.get(fqn, ()):
-                if scope == _CLASS:
+            for scope, advice_id, advice_path in handlers.get(fqn, ()):
+                if scope == _CLASS and _same_application(f.path, advice_path, index):
                     links.update(
                         (method_id, advice_id, annotation.line) for _, method_id in targets
                     )
     return sorted(links)
+
+
+def _same_application(method_path: str, advice_path: str, index: TypeIndex) -> bool:
+    """False when the build files show that no in-repo application holds both
+    files (an aspect of one Spring Boot application, a method of another)."""
+    return method_path == advice_path or index.modules.may_share_application(
+        method_path, advice_path
+    )
 
 
 def _is_aspect(cls: JavaClass, f: JavaFile, index: TypeIndex, extended: Set[str]) -> bool:
