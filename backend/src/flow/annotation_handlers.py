@@ -46,8 +46,10 @@ class Adapter(NamedTuple):
 
 
 def _adapters() -> List[Adapter]:
-    """The registered adapters, imported lazily. None yet."""
-    return []
+    """The registered adapters, imported lazily."""
+    from .spring_annotation_resolver import resolve_spring_annotation_handlers
+
+    return [Adapter("java", resolve_spring_annotation_handlers)]
 
 
 def resolve_annotation_handlers(
